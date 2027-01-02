@@ -1995,6 +1995,27 @@ class ChildSessionRuntimeTests(unittest.TestCase):
                 native.assert_called_once_with(tab, reason)
                 diagnose.assert_not_called()
 
+    def test_diagnostic_exception_still_runs_native_disconnect_cleanup(self):
+        self.save_host_hooks()
+        rt.install()
+        from ok.ui.qt.child_session import child_session_tab as ui
+        page = ui.ChildSessionTab
+        tab = SimpleNamespace(
+            _starting=True, _logged_in=False, _cancelling=False, _disposed=False,
+            _launch_generation=1, _rdp_started=10, _used_saved_password=True, _tried_passwordless=False,
+            _release_startup_guard=Mock(), _release_audio=Mock(), refresh=Mock(),
+            _clear_error_toast=Mock(), forget_password=Mock(), info_label=Mock(),
+            device_manager=Mock(), view=SimpleNamespace(is_connected=False))
+        with (patch.object(ui, 'show_toast'),
+              patch('src.child_session_diagnostics.connection_failure', side_effect=RuntimeError('secret path')),
+              patch.object(page.__base__, '_apply_status'),
+              patch.object(rt, 'maybe_auto_start_child_game')):
+            page._on_disconnected(tab, 516)
+            tab._release_startup_guard.assert_called_once()
+            tab._release_audio.assert_called_once()
+            tab.refresh.assert_called_once()
+            self.assertFalse(tab._starting)
+
     def test_rdp_failure_categories(self):
         from src.child_session_diagnostics import _advice
         for code, phrase in ((516, '已提权'), (264, '超时'), (2308, '中断'), (260, 'localhost'),

@@ -2742,21 +2742,24 @@ def install():
             self._rdp_started = None
             failed = (reason not in (0, 1, 2, 3) and (self._starting or started is not None)
                       and not self._logged_in and not self._cancelling and not self._disposed)
-            if getattr(self, '_msix_trial', None) is not None:
-                self._msix_trial.release()
-                return
-            if getattr(self, '_takeover', None):
-                if self._cancelling:
-                    self._check_cancel()
-                else:
-                    self._end_takeover()
-            if failed:
-                from src.child_session_diagnostics import connection_failure
-                self._rdp_hint, handled = connection_failure(reason, self._used_saved_password, started)
-                if handled:
-                    # 3.0.26 按 _starting 推断密码出错。已确认的连接错误只在页面提示，
-                    # 仍交给原生回调释放启动保护、音频并刷新状态。
-                    self._starting = False
+            try:
+                if getattr(self, '_msix_trial', None) is not None:
+                    return self._msix_trial.release()
+                if getattr(self, '_takeover', None):
+                    if self._cancelling:
+                        self._check_cancel()
+                    else:
+                        self._end_takeover()
+                if failed:
+                    from src.child_session_diagnostics import connection_failure
+                    self._rdp_hint, handled = connection_failure(reason, self._used_saved_password, started)
+                    if handled:
+                        # 3.0.26 按 _starting 推断密码出错。已确认的连接错误只在页面提示，
+                        # 仍交给原生回调释放启动保护、音频并刷新状态。
+                        self._starting = False
+            except Exception:
+                # 诊断或前置回调失败不能跳过原生释放与刷新；丢弃异常详情避免凭据或路径进入日志。
+                self._starting = False
             return NativeTab._on_disconnected(self, reason)
 
     def clear_consent(tab):
