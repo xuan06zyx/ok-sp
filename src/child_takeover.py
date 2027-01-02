@@ -134,9 +134,11 @@ def prepare(rows):
                 # 保持同卷重命名，避免跨卷复制改变文件身份。日志仍在原位置。
                 entry['local_hold'] = uuid.uuid4().hex
                 try:
-                    held(len(entries), entry)
+                    parked, volume = _new_local_hold(entry)
                 except ShortcutVolumeError as exc:
                     raise ShortcutVolumeError(str(exc), entry=entry['row']) from exc
+                # 实际暂存路径与卷身份写入加密日志；恢复和归档不再重新解析当前用户目录。
+                entry.update(hold_path=str(parked), hold_volume=volume)
         elif kind == 'Run':
             with key(entry) as k:
                 data = run_value(k,name)
@@ -201,21 +203,56 @@ def _local_folder():
     return Path(shell.SHGetFolderPath(0, shellcon.CSIDL_LOCAL_APPDATA, None, 0))
 
 
-def held(index, entry=None):
-    if entry is None or 'local_hold' not in entry:
-        return ROOT/f'held-{index}.lnk'
+def _new_local_hold(entry):
+    """Resolve the actual cross-volume staging path and volume before pinning them in the journal."""
     try:
         folder = _local_folder()
-        hold = uuid.UUID(str(entry['local_hold'])).hex
+        name = f'ok-sp-{uuid.UUID(str(entry["local_hold"])).hex}.lnk.bak'
         if (not folder.is_absolute() or folder.is_symlink() or folder.is_junction()
-                or not folder.is_dir() or folder.stat().st_dev != entry['fingerprint']['volume']
+                or not folder.is_dir()):
+            raise ShortcutVolumeError('启动文件夹所在卷没有可用的安全暂存位置')
+        volume = folder.stat().st_dev
+        if (volume != entry['fingerprint']['volume']
                 or folder.resolve().is_relative_to(Path(entry['path']).parent.resolve())):
             raise ShortcutVolumeError('启动文件夹所在卷没有可用的安全暂存位置')
     except ShortcutVolumeError:
         raise
     except Exception as exc:
         raise ShortcutVolumeError('无法读取本地应用数据目录') from exc
-    return folder / f'ok-sp-{hold}.lnk.bak'
+    return folder / name, int(volume)
+
+
+def _stored_hold(entry):
+    """Read the structurally valid staging path and volume pinned in the encrypted journal."""
+    try:
+        hold = uuid.UUID(str(entry['local_hold'])).hex
+        path = Path(entry['hold_path'])
+        volume = entry['hold_volume']
+        if (not path.is_absolute() or path.name != f'ok-sp-{hold}.lnk.bak'
+                or type(volume) is not int or volume != entry['fingerprint']['volume']):
+            raise ShortcutVolumeError('启动项暂存记录无效')
+    except ShortcutVolumeError:
+        raise
+    except Exception as exc:
+        raise ShortcutVolumeError('启动项暂存记录无效') from exc
+    return path, volume
+
+
+def held(index, entry=None):
+    if entry is None or 'local_hold' not in entry:
+        return ROOT/f'held-{index}.lnk'
+    path, volume = _stored_hold(entry)
+    try:
+        folder = path.parent
+        if (not folder.is_absolute() or folder.is_symlink() or folder.is_junction()
+                or not folder.is_dir() or folder.stat().st_dev != volume
+                or folder.resolve().is_relative_to(Path(entry['path']).parent.resolve())):
+            raise ShortcutVolumeError('启动文件夹所在卷的暂存位置已变化或不可用')
+    except ShortcutVolumeError:
+        raise
+    except Exception as exc:
+        raise ShortcutVolumeError('无法读取已记录的暂存目录') from exc
+    return path
 
 
 def transition(e, i, restore=False):
@@ -470,14 +507,24 @@ def archive_conflicts():
         for i,entry in enumerate(entries):
             if entry['row'][0] != '启动文件夹' or not unfinished(entry):
                 continue
-            parked = held(i, entry)
-            if not parked.is_file():
-                continue
             if 'local_hold' in entry:
-                # 保留跨盘冲突原件，归档目录记录位置，不复制或覆盖用户的新文件。
-                guard.save(dest/f'held-{i}.json', {'backup': str(parked), 'original': entry['path']})
+                # 保留跨盘冲突原件；即使暂存目录不可用也记录加密日志里的实际路径和核验状态。
+                parked, volume = _stored_hold(entry)
+                state = 'unavailable'
+                try:
+                    verified = held(i, entry)
+                    if os.path.lexists(verified):
+                        state = 'changed'
+                        if verified.is_file() and guard.fingerprint(verified) == entry['fingerprint']:
+                            state = 'verified'
+                except (OSError, ValueError):
+                    pass
+                guard.save(dest/f'held-{i}.json', {'backup': str(parked), 'original': entry['path'],
+                                                    'backup_volume': volume, 'backup_state': state})
             else:
-                parked.rename(dest/parked.name)
+                parked = held(i, entry)
+                if parked.is_file():
+                    parked.rename(dest/parked.name)
         journal_path().rename(dest/'pending.json')
         return dest
 

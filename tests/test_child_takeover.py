@@ -126,51 +126,156 @@ class LiveTakeover(unittest.TestCase):
 
     def test_split_volume_rejects_startup_as_parking_directory(self):
         t = self.t
-        item, entries = self.prepare_split_link()
-        with patch.object(t, '_local_folder', return_value=item.parent):
-            with self.assertRaises(t.ShortcutVolumeError):
-                t.held(0, entries[0])
-        self.assertTrue(item.exists())
-
-    def test_split_volume_rejects_wrong_volume_or_unreadable_parking_folder(self):
-        t = self.t
-        item, entries = self.prepare_split_link()
-        parked = t.held(0, entries[0])
-        wrong_volume = dict(entries[0], fingerprint=dict(entries[0]['fingerprint'],
-                                                           volume=entries[0]['fingerprint']['volume'] + 1))
-        with patch.object(t, '_local_folder', return_value=self.local):
-            with self.assertRaises(t.ShortcutVolumeError):
-                t.held(0, wrong_volume)
-        not_a_folder = self.root / 'not-a-directory'
-        not_a_folder.write_text('x')
-        with patch.object(t, '_local_folder', return_value=not_a_folder):
-            with self.assertRaises(t.ShortcutVolumeError):
-                t.held(0, entries[0])
-        for error in (PermissionError('denied'), RuntimeError('shell unavailable')):
-            with self.subTest(error=type(error).__name__), patch.object(t, '_local_folder', side_effect=error):
-                with self.assertRaises(t.ShortcutVolumeError):
-                    t.held(0, entries[0])
-        self.assertTrue(item.exists())
-        self.assertFalse(parked.exists())
-
-    def test_split_volume_prepare_failure_reports_entry_and_page_names_it(self):
-        from ok.child_session import protocol
-        t = self.t
         folder = self.root / 'Startup'
         folder.mkdir()
         item = folder / 'Example.lnk'
         item.write_bytes(bytes.fromhex('4c0000000114020000000000c000000000000046') + b'test')
         row = ['启动文件夹', item.name, 'Demo.exe']
         real = t.guard.fingerprint(item)
-        # 模拟 ROOT 在另一卷；暂存候选却落在启动文件夹内，必须在准备阶段安全停止。
+        fingerprint = dict(real, volume=real['volume'] + 1)
+        other = SimpleNamespace(stat=lambda: SimpleNamespace(st_dev=fingerprint['volume'] - 1))
+        with patch.object(t, 'link', return_value=item), patch.object(t, 'check_link', return_value=fingerprint), \
+                patch.object(t, '_local_folder', return_value=item.parent), patch.object(t, 'ROOT', other):
+            with self.assertRaises(t.ShortcutVolumeError):
+                t.prepare([row])
+        self.assertTrue(item.exists())
+        # 旧日志没有固定路径时也不能重新解析 LocalAppData。
+        local = self.root / 'LocalAppData'
+        local.mkdir()
+        parked = local / ('ok-sp-' + 'a' * 32 + '.lnk.bak')
+        entries = [dict(row=row, path=str(item), fingerprint=real, local_hold='a' * 32,
+                        hold_path=str(parked), hold_volume=real['volume'])]
+        with patch.object(t, '_local_folder', side_effect=AssertionError('must not resolve again')):
+            self.assertEqual(t.held(0, entries[0]), parked)
+        no_path = dict(entries[0])
+        no_path.pop('hold_path', None)
+        with self.assertRaises(t.ShortcutVolumeError):
+            t.held(0, no_path)
+        self.assertTrue(item.exists())
+
+    def test_split_volume_rejects_wrong_volume_or_unreadable_parking_folder(self):
+        t = self.t
+        item, entries = self.prepare_split_link()
+        parked = t.held(0, entries[0])
+        # 暂存位置在 prepare() 解析一次并固定在加密日志中，后续不再读取 LocalAppData。
+        self.assertEqual(entries[0]['hold_path'], str(parked))
+        self.assertEqual(entries[0]['hold_volume'], parked.parent.stat().st_dev)
+        with patch.object(t, '_local_folder', side_effect=AssertionError('must not resolve again')):
+            self.assertEqual(t.held(0, entries[0]), parked)
+        wrong_volume = dict(entries[0], hold_volume=entries[0]['hold_volume'] + 1)
+        with self.assertRaises(t.ShortcutVolumeError):
+            t.held(0, wrong_volume)
+        with self.assertRaises(t.ShortcutVolumeError):
+            t.held(0, dict(entries[0], hold_path='relative/ok-sp-x.lnk.bak'))
+        # 记录中的暂存目录被移走或卷不匹配时拒绝使用。
+        moved = dict(entries[0], hold_path=str(self.root / 'moved' / parked.name))
+        with self.assertRaises(t.ShortcutVolumeError):
+            t.held(0, moved)
+        not_a_folder = self.root / 'not-a-directory'
+        not_a_folder.write_text('x')
+        with self.assertRaises(t.ShortcutVolumeError):
+            t.held(0, dict(entries[0], hold_path=str(not_a_folder / parked.name)))
+        bad_volume_dir = self.root / 'wrong-volume'
+        bad_volume_dir.mkdir()
+        with patch.object(Path, 'stat', return_value=SimpleNamespace(st_dev=8472, st_mode=0o40777)):
+            with self.assertRaises(t.ShortcutVolumeError):
+                t.held(0, dict(entries[0], hold_path=str(bad_volume_dir / parked.name)))
+        self.assertTrue(item.exists())
+        self.assertFalse(parked.exists())
+
+    def test_split_volume_redirected_local_folder_between_takeover_and_restore(self):
+        t = self.t
+        item, entries = self.prepare_split_link()
+        before = t.guard.fingerprint(item)
+        original = item.read_bytes()
+        t.apply(entries)
+        entry = t.read_backup()[0]
+        parked = Path(entry['hold_path'])
+        self.assertEqual(parked.parent, self.local)
+        self.assertEqual(t.guard.fingerprint(parked), before)
+        # takeover 后把 LocalAppData 指向另一个目录 B（仍位于启动卷），旧暂存文件仍在 A。
+        redirected = self.root / 'redirected-local'
+        redirected.mkdir()
+        with patch.object(t, '_local_folder', return_value=redirected):
+            self.assertTrue(t.restore())
+        self.assertFalse(t.journal_path().exists())
+        self.assertFalse(parked.exists())
+        self.assertEqual(t.guard.fingerprint(item), before)
+        self.assertEqual(item.read_bytes(), original)
+
+    def test_redirected_local_folder_conflict_archive_records_actual_stored_path_and_retains_original(self):
+        from ok.child_session import protocol
+        t = self.t
+        item, entries = self.prepare_split_link()
+        original = item.read_bytes()
+        before = t.guard.fingerprint(item)
+        t.apply(entries)
+        entry = t.read_backup()[0]
+        parked = Path(entry['hold_path'])
+        self.assertEqual(t.guard.fingerprint(parked), before)
+        user_new = b'user replacement'
+        item.write_bytes(user_new)
+        redirected = self.root / 'redirected-local'
+        redirected.mkdir()
+        with patch.object(t, '_local_folder', return_value=redirected):
+            self.assertFalse(t.restore())
+            dest = t.archive_conflicts()
+        info = protocol.read_json(dest / 'held-0.json')
+        self.assertEqual(item.read_bytes(), user_new)
+        self.assertTrue(parked.exists())
+        self.assertEqual(t.guard.fingerprint(parked), before)
+        self.assertEqual(parked.read_bytes(), original)
+        self.assertEqual(Path(info['backup']), parked)
+        self.assertEqual(Path(info['original']), item)
+        self.assertEqual(info['backup_volume'], parked.parent.stat().st_dev)
+        self.assertEqual(info['backup_state'], 'verified')
+        self.assertFalse((dest / parked.name).exists())
+        self.assertFalse(t.journal_path().exists())
+        self.assertTrue((dest / 'pending.json').is_file())
+
+    def test_redirected_or_unavailable_staging_archive_still_records_path_without_moving_pending_early(self):
+        from ok.child_session import protocol
+        t = self.t
+        item, entries = self.prepare_split_link()
+        t.apply(entries)
+        entry = t.read_backup()[0]
+        parked = Path(entry['hold_path'])
+        redirected = self.root / 'redirected-empty'
+        redirected.mkdir()
+        item.write_bytes(b'user change')
+        with patch.object(t, '_local_folder', return_value=redirected):
+            self.assertFalse(t.restore())
+        parked.rename(parked.with_name('moved-away.bak'))
+        dest = t.archive_conflicts()
+        info = protocol.read_json(dest / 'held-0.json')
+        self.assertEqual(Path(info['backup']), parked)
+        self.assertEqual(Path(info['original']), item)
+        self.assertEqual(info['backup_state'], 'unavailable')
+        self.assertTrue((dest / 'pending.json').is_file())
+        self.assertFalse(t.journal_path().exists())
+        self.assertEqual(item.read_bytes(), b'user change')
+
+    def test_split_volume_prepare_failure_reports_entry_and_page_names_it(self):
+        from ok.child_session import protocol
+        t = self.t
+        folder = self.root / 'Startup'
+        folder.mkdir(exist_ok=True)
+        item = folder / 'Example.lnk'
+        item.write_bytes(bytes.fromhex('4c0000000114020000000000c000000000000046') + b'test')
+        row = ['启动文件夹', item.name, 'Demo.exe']
+        real = t.guard.fingerprint(item)
+        # 真实 ROOT 位于本机另一卷，临时启动快捷方式所在卷与它不同。
         fingerprint = dict(real, volume=real['volume'] + 1)
         token = 'c' * 32
         t.guard.save(t.ROOT / (token + '.request'), [row])
+        bad_dir = self.root / 'not-a-directory-here'
         with patch.object(t, 'link', return_value=item), \
                 patch.object(t, 'check_link', return_value=fingerprint), \
-                patch.object(t, '_local_folder', return_value=folder), \
+                patch.object(t, '_local_folder', return_value=bad_dir), \
                 patch.object(t.isolation, 'TAKEOVER', True), patch.object(t, 'selected', return_value=[row]), \
-                patch('win32api.OpenProcess'):
+                patch('win32api.OpenProcess') as open_process, \
+                patch('win32event.WaitForSingleObject', side_effect=lambda owner, timeout: 0 if timeout == 0 else 258):
+            open_process.return_value.Close = lambda: None
             with self.assertRaises(t.ShortcutVolumeError):
                 t.supervise(123, token)
         self.assertEqual(protocol.read_json(t.ROOT / 'failed.json'),
@@ -332,7 +437,9 @@ class LiveTakeover(unittest.TestCase):
         self.assertFalse(t.journal_path().exists())
         self.assertTrue((dest / 'pending.json').is_file())
         self.assertEqual(protocol.read_json(dest / 'pending.json')['version'], 2)
-        self.assertEqual(protocol.read_json(pointer), {'backup': str(parked), 'original': str(item)})
+        self.assertEqual(protocol.read_json(pointer), {'backup': str(parked), 'original': str(item),
+                                                       'backup_volume': parked.parent.stat().st_dev,
+                                                       'backup_state': 'verified'})
         self.assertTrue(parked.exists())
         self.assertEqual(t.guard.fingerprint(parked), before)
         self.assertEqual(parked.read_bytes(), original)
